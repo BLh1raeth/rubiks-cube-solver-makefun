@@ -422,16 +422,108 @@ function buildTables() {
   // necessary to reach the phase-2 subgroup, so it is a valid phase-1
   // lower bound and strengthens the pruning.
   T.twistFlip = bfsJoint([N_TWIST, N_FLIP], [T.twist, T.flip]);
+  buildTFS();
   T.ready = true;
 }
 
+// --- Truncated (twist,flip,slice) joint pruning table (sprint3, other-AI P0).
+// Reverse BFS from (twist,flip,slice)=(0,0,0) to radius TFS_R over the 18
+// moves. Key = (twist*2048+flip)*495+slice (Uint32, max 2,217,093,119).
+// The full space (2187*2048*495 ~= 2.2e9) is far too big for a dense table,
+// so this is a sparse open-addressing hash table: keys Uint32Array
+// (0xFFFFFFFF = empty), dists Uint8Array. Lookup returns the exact distance
+// if <= R, else R+1 -- a valid lower bound either way, so the table is an
+// admissible phase-1 pruning bound. Radius 6 ~= 1.2M states, radius 7
+// ~= 13.6M (Kociemba symmetry-compressed estimates, upper bounds).
+// TFS_R / TFS_OFF are env knobs for the experiment only.
+const TFS_R = 7;
+function buildTFS() {
+  if (T.tfs) return;
+  const R = TFS_R;
+  const capBits = 25;
+  const cap = 1 << capBits;
+  const mask = cap - 1;
+  const keys = new Uint32Array(cap).fill(0xFFFFFFFF);
+  const dists = new Uint8Array(cap);
+  const twistT = T.twist, flipT = T.flip, sliceMoveT = T.sliceMove;
+  const hash = (k) => (Math.imul(k, 2654435761) >>> 0) & mask;
+  const insert = (k, d) => {
+    let i = hash(k);
+    while (true) {
+      const kk = keys[i];
+      if (kk === 0xFFFFFFFF) { keys[i] = k; dists[i] = d; return true; }
+      if (kk === k) return false;
+      i = (i + 1) & mask;
+    }
+  };
+  const findSlot = (k) => {
+    let i = hash(k);
+    while (true) {
+      const kk = keys[i];
+      if (kk === 0xFFFFFFFF) return -1;
+      if (kk === k) return i;
+      i = (i + 1) & mask;
+    }
+  };
+  let qcap = R <= 6 ? (1 << 21) : (1 << 24);
+  let queue = new Uint32Array(qcap);
+  let qh = 0, qt = 0;
+  insert(0, 0);
+  queue[qt++] = 0;
+  let entries = 1;
+  const byDepth = [1];
+  while (qh < qt) {
+    const s = queue[qh++];
+    const si = findSlot(s);
+    const d = dists[si];
+    if (d >= R) continue;
+    // decode s -> (tw, fl, sl): s = (tw*2048+fl)*495+sl
+    const tw = (s / (2048 * 495)) | 0;
+    const rem = s - tw * 2048 * 495;
+    const fl = (rem / 495) | 0;
+    const sl = rem - fl * 495;
+    const baseT = tw * 18, baseF = fl * 18, baseS = sl * 18;
+    for (let m = 0; m < 18; m++) {
+      const ntw = twistT[baseT + m];
+      const nfl = flipT[baseF + m];
+      const nsl = sliceMoveT[baseS + m];
+      const nk = (ntw * 2048 + nfl) * 495 + nsl;
+      if (insert(nk, d + 1)) {
+        if (qt >= qcap) {
+          const nq = new Uint32Array(qcap * 2);
+          nq.set(queue);
+          queue = nq;
+          qcap *= 2;
+        }
+        queue[qt++] = nk;
+        entries++;
+        byDepth[d + 1] = (byDepth[d + 1] || 0) + 1;
+      }
+    }
+  }
+  T.tfs = { keys, dists, mask, R, entries };
+  queue = null;
+}
+// Module-level lookup (cold paths, e.g. dist1Of). Hot paths hoist the arrays.
+function tfsLookup(flip, twist, slice) {
+  const t = T.tfs;
+  if (!t) return 0;
+  const k = (twist * 2048 + flip) * 495 + slice;
+  let i = (Math.imul(k, 2654435761) >>> 0) & t.mask;
+  while (true) {
+    const kk = t.keys[i];
+    if (kk === 0xFFFFFFFF) return t.R + 1;
+    if (kk === k) return t.dists[i];
+    i = (i + 1) & t.mask;
+  }
+}
 // ---------------------------------------------------------------- two-phase search
 // searchFrom runs the two-phase DFS from explicit starting coordinates.
 // state = { spent, stop, best, bestLen } is shared by the caller across
 // calls, so pre-move variants share one node budget and one best bound.
 // d1min..d1max is the range of phase-1 depths to try (a single depth for a
 // pre-move variant, the full range for a plain search).
-function searchFrom(start, d1min, d1max, nodeBudget, state) {
+function searchFrom(start, d1min, d1max, nodeBudget, state, useTFS) {
   buildTables();
   // Hoisted table locals: the hot loop must not chase properties on T.
   const flipT = T.flip, twistT = T.twist, frT = T.FRtoBR;
@@ -440,6 +532,24 @@ function searchFrom(start, d1min, d1max, nodeBudget, state) {
   const sFlip = T.sliceFlip, sTwist = T.sliceTwist;
   const sUrd = T.sliceURtoDFParity, sUrf = T.sliceURFtoDLFParity;
   const twistFlipT = T.twistFlip || null;
+  const tfsT = (useTFS === false) ? null : (T.tfs || null);
+  const tfsKeys = tfsT ? tfsT.keys : null;
+  const tfsDists = tfsT ? tfsT.dists : null;
+  const tfsMask = tfsT ? tfsT.mask : 0;
+  const tfsR = tfsT ? tfsT.R : 0;
+  // Hot-path TFS lookup (inlined probe). Returns exact distance if <= R,
+  // else R+1. Only called after the cheap tables pass and only when
+  // togo <= R (otherwise the bound R+1 can never prune).
+  const tfsD = (fl, tw, sl) => {
+    const k = (tw * 2048 + fl) * 495 + sl;
+    let i = (Math.imul(k, 2654435761) >>> 0) & tfsMask;
+    while (true) {
+      const kk = tfsKeys[i];
+      if (kk === 0xFFFFFFFF) return tfsR + 1;
+      if (kk === k) return tfsDists[i];
+      i = (i + 1) & tfsMask;
+    }
+  };
   const flip0 = start.flip;
   const twist0 = start.twist;
   const flipC0 = start.flipC || 0;
@@ -457,7 +567,8 @@ function searchFrom(start, d1min, d1max, nodeBudget, state) {
   // a pruning first table skips the second lookup.
   const dist1ok = (flip, twist, slice, togo) =>
     sFlip[N_SLICE * flip + slice] <= togo && sTwist[N_SLICE * twist + slice] <= togo &&
-    (twistFlipT === null || twistFlipT[twist * N_FLIP + flip] <= togo);
+    (twistFlipT === null || twistFlipT[twist * N_FLIP + flip] <= togo) &&
+    (tfsKeys === null || togo > tfsR || tfsD(flip, twist, slice) <= togo);
   const dist1okC = (flip, twist, slice, flipC, twistC, togo) =>
     dist1ok(flip, twist, slice, togo) &&
     (!CONJ90_ON || twistFlipT === null || twistFlipT[twistC * N_FLIP + flipC] <= togo);
@@ -551,6 +662,7 @@ function searchFrom(start, d1min, d1max, nodeBudget, state) {
         nfC = flipT[baseFC + cm]; ntC = twistT[baseTC + cm];
         if (twistFlipT[ntC * N_FLIP + nfC] > togo - 1) continue;
       }
+      if (tfsKeys !== null && togo - 1 <= tfsR && tfsD(nf, nt, ns) > togo - 1) continue;
       path[depth] = m;
       phase1(depth + 1, togo - 1, nf, nt, ns, (m / 3) | 0, nfC, ntC);
       if (state.stop) return;
@@ -595,6 +707,7 @@ function dist1Of(start) {
   if (CONJ90_ON && T.twistFlip) {
     d = Math.max(d, T.twistFlip[start.twistC * N_FLIP + start.flipC]);
   }
+  if (T.tfs) d = Math.max(d, tfsLookup(start.flip, start.twist, start.slice));
   return d;
 }
 
@@ -604,7 +717,7 @@ function dist1Of(start) {
 function solveCube(cube, maxLength, nodeBudget) {
   buildTables();
   const state = { spent: 0, stop: false, best: null, bestLen: maxLength + 1 };
-  searchFrom(coordsOf(cube), 0, maxLength, nodeBudget, state);
+  searchFrom(coordsOf(cube), 0, maxLength, nodeBudget, state, true);
   return state.best;
 }
 
@@ -617,7 +730,7 @@ function solveCube(cube, maxLength, nodeBudget) {
 // PRE_MINP1 (shallower searches are cut off at the root anyway). All
 // variants share one deterministic node budget.
 const PRE_QMAX = 3;
-const PRE_NODES = 150000;
+const PRE_NODES = 100000;
 const PRE_MINP1 = 7;
 let QLIST_CACHE = null;
 function solveCubePre(cube, maxLength, nodeBudget, qMinLen) {
@@ -651,7 +764,7 @@ function solveCubePre(cube, maxLength, nodeBudget, qMinLen) {
         if (info.d1 > d1) continue;
         state.bestLen = gBestLen - ql;
         state.best = null;
-        searchFrom(info.start, d1, d1, nodeBudget, state);
+        searchFrom(info.start, d1, d1, nodeBudget, state, false);
         if (state.best !== null) {
           const total = ql + state.best.length;
           if (total < gBestLen) {
@@ -803,7 +916,7 @@ function allViews() {
 //    as a safety net for pathological >= 21 cubes.
 //  * No pass-3: it adds nothing once the (twist,flip) table is in.
 const P2MIN = 21;
-const P2NODES = 100000;
+const P2NODES = 70000;
 const MIRMIN = 21;
 function solveOneCube(facelets) {
   const cube0 = Cube.fromFacelets(facelets);
@@ -899,3 +1012,4 @@ for (const id of readdirSync(I).sort()) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
 }
+
