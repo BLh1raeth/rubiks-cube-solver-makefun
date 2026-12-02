@@ -106,6 +106,77 @@ function inverseCube(c) {
   return inv;
 }
 
+// Conjugation by the 90-degree whole-cube rotation about the UD axis
+// (x,z)->(z,-x), built via facelets: rotate sticker positions, then relabel
+// colours so centres read solved again. Verified (conj90b): single moves map
+// to the face-mapped move, conj(C o m) = conj(C) o g(m), order 4, and the
+// phase-2 subgroup is closed under it, so the (twist,flip) distance of the
+// conjugated state is an admissible phase-1 lower bound.
+// Conjugate pruning is always on (verified gain, see sprint2 notes).
+const CONJ90_ON = true;
+const GFACE90 = [0, 5, 1, 3, 2, 4];
+const CONJMOVE90 = Array.from({ length: 18 }, (_, m) => GFACE90[(m / 3) | 0] * 3 + (m % 3));
+// Direct 90-degree UD conjugation (verified 500/500 against the facelet
+// construction in conj90-direct-check.mjs): cp'[g(p)] = g(cp[p]) with co
+// preserved; ep'[g(p)] = g(ep[p]); eo'[g(p)] = eo[p] ^ (p slice) ^ (cubie
+// slice). The double flip is because both the position's EF order and the
+// cubie's EC order reverse for slice edges under this rotation.
+const POS_C90 = [3, 0, 1, 2, 7, 4, 5, 6];
+const POS_E90 = [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10];
+const conjCube90 = (C) => {
+  const R = new Cube();
+  for (let p = 0; p < 8; p++) { R.cp[POS_C90[p]] = POS_C90[C.cp[p]]; R.co[POS_C90[p]] = C.co[p]; }
+  for (let p = 0; p < 12; p++) { R.ep[POS_E90[p]] = POS_E90[C.ep[p]]; R.eo[POS_E90[p]] = C.eo[p] ^ (p >= 8 ? 1 : 0) ^ (C.ep[p] >= 8 ? 1 : 0); }
+  return R;
+};
+
+// Merge adjacent same-axis moves (and the opposite-face sandwich case) in a
+// concatenated move list. Power encoding: 0 quarter, 1 half, 2 counter.
+// Combining p and q on one face gives (p + q + 1) % 4, where 3 cancels.
+function mergeMoves(moves) {
+  const out = [];
+  for (const m of moves) {
+    if (out.length === 0) { out.push(m); continue; }
+    const axisCur = (m / 3) | 0;
+    const axisLast = (out[out.length - 1] / 3) | 0;
+    if (axisCur === axisLast) {
+      const pow = (m % 3 + out[out.length - 1] % 3 + 1) % 4;
+      if (pow === 3) out.pop(); else out[out.length - 1] = axisCur * 3 + pow;
+      continue;
+    }
+    if (out.length > 1 && axisCur % 3 === axisLast % 3 &&
+        axisCur === ((out[out.length - 2] / 3) | 0)) {
+      const pow = (m % 3 + out[out.length - 2] % 3 + 1) % 4;
+      if (pow === 3) {
+        out[out.length - 2] = out[out.length - 1];
+        out.pop();
+      } else {
+        out[out.length - 2] = axisCur * 3 + pow;
+      }
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
+// All canonical pre-move sequences of length 0..maxLen (no face twice in a
+// row, opposite faces only in U-then-D / R-then-L / F-then-B order).
+function enumQ(maxLen) {
+  const out = [[]];
+  const rec = (cur, last) => {
+    if (cur.length >= maxLen) return;
+    for (const m of NEXT1[last]) {
+      cur.push(m);
+      out.push(cur.slice());
+      rec(cur, (m / 3) | 0);
+      cur.pop();
+    }
+  };
+  rec([], 6);
+  return out;
+}
+
 // ---------------------------------------------------------------- coordinates
 const factorial = (n) => { let r = 1; for (let i = 2; i <= n; i++) r *= i; return r; };
 const choose = (n, k) => {
@@ -355,10 +426,12 @@ function buildTables() {
 }
 
 // ---------------------------------------------------------------- two-phase search
-// Iterative deepening on the phase-1 depth; for every phase-1 solution the
-// phase-2 depth is tried from its lower bound upward. The search keeps going
-// after its first solution for shorter ones until the node budget is spent.
-function solveCube(cube, maxLength, nodeBudget) {
+// searchFrom runs the two-phase DFS from explicit starting coordinates.
+// state = { spent, stop, best, bestLen } is shared by the caller across
+// calls, so pre-move variants share one node budget and one best bound.
+// d1min..d1max is the range of phase-1 depths to try (a single depth for a
+// pre-move variant, the full range for a plain search).
+function searchFrom(start, d1min, d1max, nodeBudget, state) {
   buildTables();
   // Hoisted table locals: the hot loop must not chase properties on T.
   const flipT = T.flip, twistT = T.twist, frT = T.FRtoBR;
@@ -367,26 +440,27 @@ function solveCube(cube, maxLength, nodeBudget) {
   const sFlip = T.sliceFlip, sTwist = T.sliceTwist;
   const sUrd = T.sliceURtoDFParity, sUrf = T.sliceURFtoDLFParity;
   const twistFlipT = T.twistFlip || null;
-  const flip0 = COORD.flip.get(cube);
-  const twist0 = COORD.twist.get(cube);
-  const frtobr0 = COORD.FRtoBR.get(cube);
-  const slice0 = (frtobr0 / 24) | 0;
-  const parity0 = cornerParity(cube);
-  const urftodlf0 = COORD.URFtoDLF.get(cube);
-  const urtoul0 = COORD.URtoUL.get(cube);
-  const ubtodf0 = COORD.UBtoDF.get(cube);
+  const flip0 = start.flip;
+  const twist0 = start.twist;
+  const flipC0 = start.flipC || 0;
+  const twistC0 = start.twistC || 0;
+  const frtobr0 = start.frtobr;
+  const slice0 = start.slice;
+  const parity0 = start.parity;
+  const urftodlf0 = start.urftodlf;
+  const urtoul0 = start.urtoul;
+  const ubtodf0 = start.ubtodf;
 
   const path = new Int8Array(64);
-  let best = null;
-  let bestLen = maxLength + 1;
-  let spent = 0;
-  let stop = false;
 
   // dist1/dist2 are only ever needed as "is it <= togo"; evaluate lazily so
   // a pruning first table skips the second lookup.
   const dist1ok = (flip, twist, slice, togo) =>
     sFlip[N_SLICE * flip + slice] <= togo && sTwist[N_SLICE * twist + slice] <= togo &&
     (twistFlipT === null || twistFlipT[twist * N_FLIP + flip] <= togo);
+  const dist1okC = (flip, twist, slice, flipC, twistC, togo) =>
+    dist1ok(flip, twist, slice, togo) &&
+    (!CONJ90_ON || twistFlipT === null || twistFlipT[twistC * N_FLIP + flipC] <= togo);
   const dist2 = (urtodf, urftodlf, slice2, parity) =>
     Math.max(
       sUrd[(N_SLICE2 * urtodf + slice2) * 2 + parity],
@@ -397,7 +471,7 @@ function solveCube(cube, maxLength, nodeBudget) {
   // solved. Children are distance-checked here before recursing, so a
   // pruned child costs two table reads and no function call.
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
-    if (++spent > nodeBudget) { stop = true; return false; }
+    if (++state.spent > nodeBudget) { state.stop = true; return false; }
     if (togo === 0) return true;
     const baseUrd = urtodf * 18, baseUrf = urftodlf * 18, baseFr = frtobr * 18;
     const next = NEXT2[last];
@@ -409,7 +483,7 @@ function solveCube(cube, maxLength, nodeBudget) {
       if (sUrf[(N_SLICE2 * nf2 + nbr) * 2 + npar] > togo - 1) continue;
       path[depth] = m;
       if (phase2(depth + 1, togo - 1, nu, nf2, nbr, npar, (m / 3) | 0)) return true;
-      if (stop) return false;
+      if (state.stop) return false;
     }
     return false;
   }
@@ -434,13 +508,13 @@ function solveCube(cube, maxLength, nodeBudget) {
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     const slice2 = frtobr % N_SLICE2;
     const d2min = dist2(urtodf, urftodlf, slice2, parity);
-    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+    for (let d2 = d2min; d1 + d2 < state.bestLen; d2++) {
       if (phase2(d1, d2, urtodf, urftodlf, slice2, parity, last)) {
-        best = Array.from(path.subarray(0, d1 + d2));
-        bestLen = d1 + d2;
+        state.best = Array.from(path.subarray(0, d1 + d2));
+        state.bestLen = d1 + d2;
         return;
       }
-      if (stop) return;
+      if (state.stop) return;
     }
   }
 
@@ -448,13 +522,22 @@ function solveCube(cube, maxLength, nodeBudget) {
   // recursing. A pruned child therefore costs a few table reads and no call,
   // and `spent` now counts surviving nodes only, so the same nominal budget
   // covers strictly more of the tree than before.
-  function phase1(depth, togo, flip, twist, slice, last) {
-    if (++spent > nodeBudget) { stop = true; return; }
+  function phase1(depth, togo, flip, twist, slice, last, flipC, twistC) {
+    if (++state.spent > nodeBudget) { state.stop = true; return; }
     if (togo === 0) {
       if (depth === 0 || !IN_MOVES2[path[depth - 1]]) tryPhase2(depth);
       return;
     }
+    // Early phase-2 attempt: this node is already in the phase-2 subgroup,
+    // so a solution with a shorter phase-1 than the nominal depth exists.
+    // (A pre-move variant's nominal depth is the total phase-1 length for
+    // that variant, so without this the shorter phase-1 would be missed.)
+    if (togo <= 5 && flip === 0 && twist === 0 && slice === 0) {
+      tryPhase2(depth);
+      if (state.stop) return;
+    }
     const baseF = flip * 18, baseT = twist * 18, baseS = slice * 18;
+    const baseFC = flipC * 18, baseTC = twistC * 18;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -462,16 +545,124 @@ function solveCube(cube, maxLength, nodeBudget) {
       if (sFlip[N_SLICE * nf + ns] > togo - 1) continue;
       if (sTwist[N_SLICE * nt + ns] > togo - 1) continue;
       if (twistFlipT !== null && twistFlipT[nt * N_FLIP + nf] > togo - 1) continue;
+      let nfC = 0, ntC = 0;
+      if (CONJ90_ON && twistFlipT !== null) {
+        const cm = CONJMOVE90[m];
+        nfC = flipT[baseFC + cm]; ntC = twistT[baseTC + cm];
+        if (twistFlipT[ntC * N_FLIP + nfC] > togo - 1) continue;
+      }
       path[depth] = m;
-      phase1(depth + 1, togo - 1, nf, nt, ns, (m / 3) | 0);
-      if (stop) return;
+      phase1(depth + 1, togo - 1, nf, nt, ns, (m / 3) | 0, nfC, ntC);
+      if (state.stop) return;
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
-    if (dist1ok(flip0, twist0, slice0, d1)) phase1(0, d1, flip0, twist0, slice0, 6);
+  for (let d1 = d1min; d1 <= d1max && d1 < state.bestLen && !state.stop; d1++) {
+    if (dist1okC(flip0, twist0, slice0, flipC0, twistC0, d1)) phase1(0, d1, flip0, twist0, slice0, 6, flipC0, twistC0);
   }
-  return best;
+}
+
+function coordsOf(cube) {
+  const frtobr = COORD.FRtoBR.get(cube);
+  const start = {
+    flip: COORD.flip.get(cube),
+    twist: COORD.twist.get(cube),
+    frtobr,
+    slice: (frtobr / 24) | 0,
+    parity: cornerParity(cube),
+    urftodlf: COORD.URFtoDLF.get(cube),
+    urtoul: COORD.URtoUL.get(cube),
+    ubtodf: COORD.UBtoDF.get(cube),
+    flipC: 0,
+    twistC: 0,
+  };
+  if (CONJ90_ON) {
+    const CC = conjCube90(cube);
+    if (CC !== null) {
+      start.flipC = COORD.flip.get(CC);
+      start.twistC = COORD.twist.get(CC);
+    }
+  }
+  return start;
+}
+
+function dist1Of(start) {
+  let d = Math.max(
+    T.sliceFlip[N_SLICE * start.flip + start.slice],
+    T.sliceTwist[N_SLICE * start.twist + start.slice],
+    T.twistFlip ? T.twistFlip[start.twist * N_FLIP + start.flip] : 0,
+  );
+  if (CONJ90_ON && T.twistFlip) {
+    d = Math.max(d, T.twistFlip[start.twistC * N_FLIP + start.flipC]);
+  }
+  return d;
+}
+
+// Plain two-phase search (no pre-moves): iterative deepening on phase-1
+// depth; keeps going after its first solution for shorter ones until the
+// node budget is spent.
+function solveCube(cube, maxLength, nodeBudget) {
+  buildTables();
+  const state = { spent: 0, stop: false, best: null, bestLen: maxLength + 1 };
+  searchFrom(coordsOf(cube), 0, maxLength, nodeBudget, state);
+  return state.best;
+}
+
+// Pre-move search. For a short sequence Q, let X be the cube Q-then-scramble
+// (left-multiplication: X = Q o C). A two-phase solution A o B of X gives a
+// solution A o B o Q of C, because (Q o C) o (A o B) = solved implies
+// C o (A o B) = Q^-1, hence C o (A o B o Q) = solved. The phase-1 length
+// searched is the total L1 = |Q| + d1, enumerated ascending so cheap shallow
+// work runs first; the phase-1 depth for a variant is L1 - |Q|, never below
+// PRE_MINP1 (shallower searches are cut off at the root anyway). All
+// variants share one deterministic node budget.
+const PRE_QMAX = 3;
+const PRE_NODES = 150000;
+const PRE_MINP1 = 7;
+let QLIST_CACHE = null;
+function solveCubePre(cube, maxLength, nodeBudget, qMinLen) {
+  buildTables();
+  if (PRE_QMAX <= 0) return solveCube(cube, maxLength, nodeBudget);
+  const qMin = qMinLen === undefined ? 0 : qMinLen;
+  if (QLIST_CACHE === null || QLIST_CACHE.maxLen !== PRE_QMAX) {
+    QLIST_CACHE = { maxLen: PRE_QMAX, list: enumQ(PRE_QMAX) };
+  }
+  const state = { spent: 0, stop: false, best: null, bestLen: maxLength + 1 };
+  let gBest = null;
+  let gBestLen = maxLength + 1;
+  // Precompute, for every Q, the coordinates of X = Q o C and its phase-1
+  // lower bound, grouped by |Q| and sorted by bound ascending so the most
+  // promising variants spend the shared budget first.
+  const byLen = Array.from({ length: PRE_QMAX + 1 }, () => []);
+  for (const q of QLIST_CACHE.list) {
+    const X = new Cube().apply(q);
+    X.multiply(cube);
+    const start = coordsOf(X);
+    byLen[q.length].push({ q, start, d1: dist1Of(start) });
+  }
+  for (const arr of byLen) arr.sort((a, b) => a.d1 - b.d1);
+  for (let L1 = 0; L1 < gBestLen && !state.stop; L1++) {
+    const maxQ = Math.min(PRE_QMAX, L1 - PRE_MINP1);
+    if (maxQ < qMin) continue;
+    for (let ql = maxQ; ql >= qMin; ql--) {
+      const d1 = L1 - ql;
+      for (const info of byLen[ql]) {
+        if (state.stop) break;
+        if (info.d1 > d1) continue;
+        state.bestLen = gBestLen - ql;
+        state.best = null;
+        searchFrom(info.start, d1, d1, nodeBudget, state);
+        if (state.best !== null) {
+          const total = ql + state.best.length;
+          if (total < gBestLen) {
+            gBestLen = total;
+            gBest = mergeMoves([...state.best, ...info.q]);
+          }
+        }
+      }
+    }
+  }
+  return gBest;
 }
 
 // ---------------------------------------------------------------- whole-cube rotations
@@ -627,6 +818,8 @@ function solveOneCube(facelets) {
     if (best === null || moves.length < best.length) { best = moves; if (view) bestView = view; }
   };
   const axisList = axisViews();
+  // Pass 1: plain two-phase search, full budget per view. This pass
+  // reproduces the current solver exactly, so pre-moves can only improve.
   for (const { rot, invFm } of axisList) {
     const rotated = Cube.fromFacelets(relabelByCentres(applyRotation(facelets, rot)));
     if (rotated === null) continue;
@@ -634,6 +827,20 @@ function solveOneCube(facelets) {
     consider(translate(solveCube(rotated, MAX_LEN, NODES_PER_VIEW)), { rc: rotated, tr: translate, inv: false });
     const invSolved = solveCube(inverseCube(rotated), MAX_LEN, NODES_PER_VIEW);
     if (invSolved) consider(translate(invertMoves(invSolved)), { rc: rotated, tr: translate, inv: true });
+  }
+  // Pass 2: pre-move variants (Q >= 1 only), separate budget, searching
+  // strictly shorter than the current best.
+  if (best !== null) {
+    for (const { rot, invFm } of axisList) {
+      if (best === null || best.length <= 1) break;
+      const rotated = Cube.fromFacelets(relabelByCentres(applyRotation(facelets, rot)));
+      if (rotated === null) continue;
+      const translate = (moves) => (moves ? moves.map((m) => invFm[(m / 3) | 0] * 3 + (m % 3)) : null);
+      consider(translate(solveCubePre(rotated, best.length - 1, PRE_NODES, 1)), { rc: rotated, tr: translate, inv: false });
+      if (best === null || best.length <= 1) break;
+      const invSolved = solveCubePre(inverseCube(rotated), best.length - 1, PRE_NODES, 1);
+      if (invSolved) consider(translate(invertMoves(invSolved)), { rc: rotated, tr: translate, inv: true });
+    }
   }
   // Mirror views (24 improper symmetries, here the 6 axis mirrors): only for
   // cubes still long after the axis views, since near-optimal cubes gain
@@ -643,8 +850,8 @@ function solveOneCube(facelets) {
       const rotated = Cube.fromFacelets(relabelByCentres(mirrorFacelets(relabelByCentres(applyRotation(facelets, rot)))));
       if (rotated === null) continue;
       const translate = (moves) => (moves ? moves.map((m) => { const mm = mirrorMove(m); return invFm[(mm / 3) | 0] * 3 + (mm % 3); }) : null);
-      consider(translate(solveCube(rotated, MAX_LEN, NODES_PER_VIEW)), { rc: rotated, tr: translate, inv: false });
-      const invSolved = solveCube(inverseCube(rotated), MAX_LEN, NODES_PER_VIEW);
+      consider(translate(solveCubePre(rotated, MAX_LEN, NODES_PER_VIEW)), { rc: rotated, tr: translate, inv: false });
+      const invSolved = solveCubePre(inverseCube(rotated), MAX_LEN, NODES_PER_VIEW);
       if (invSolved) consider(translate(invertMoves(invSolved)), { rc: rotated, tr: translate, inv: true });
     }
   }
@@ -658,9 +865,9 @@ function solveOneCube(facelets) {
       if (rotated === null) continue;
       const translate = (moves) => (moves ? moves.map((m) => invFm[(m / 3) | 0] * 3 + (m % 3)) : null);
       const lim = best.length - 1;
-      consider(translate(solveCube(rotated, lim, P2NODES)), { rc: rotated, tr: translate, inv: false });
+      consider(translate(solveCubePre(rotated, lim, P2NODES)), { rc: rotated, tr: translate, inv: false });
       if (best !== null && best.length <= 17) break;
-      const invSolved = solveCube(inverseCube(rotated), best !== null ? best.length - 1 : MAX_LEN, P2NODES);
+      const invSolved = solveCubePre(inverseCube(rotated), best !== null ? best.length - 1 : MAX_LEN, P2NODES);
       if (invSolved) consider(translate(invertMoves(invSolved)), { rc: rotated, tr: translate, inv: true });
       if (best !== null && best.length <= 17) break;
     }
