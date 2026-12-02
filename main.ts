@@ -426,21 +426,30 @@ function buildTables() {
   T.ready = true;
 }
 
-// --- Truncated (twist,flip,slice) joint pruning table (sprint3, other-AI P0).
-// Reverse BFS from (twist,flip,slice)=(0,0,0) to radius TFS_R over the 18
-// moves. Key = (twist*2048+flip)*495+slice (Uint32, max 2,217,093,119).
-// The full space (2187*2048*495 ~= 2.2e9) is far too big for a dense table,
-// so this is a sparse open-addressing hash table: keys Uint32Array
-// (0xFFFFFFFF = empty), dists Uint8Array. Lookup returns the exact distance
-// if <= R, else R+1 -- a valid lower bound either way, so the table is an
-// admissible phase-1 pruning bound. Radius 6 ~= 1.2M states, radius 7
-// ~= 13.6M (Kociemba symmetry-compressed estimates, upper bounds).
-// TFS_R / TFS_OFF are env knobs for the experiment only.
+// --- Truncated (twist,flip,slice) joint pruning, sprint4: membership filter.
+// Exact BFS to R=6 (1,138,856 states) in a small hash; every R<=6 state and
+// every 18 successors of every depth-6 state go into a k=2 bit filter of
+// 2^25 bits (32 MiB). A filter MISS means phase-1 distance > 7 (safe prune);
+// a HIT means "maybe <= 7" (false positives only weaken pruning, never cut
+// a real solution). The R6 hash is kept for dist1Of (cold path): exact
+// distance if <= 6, else 7 (a valid lower bound). Filter lookups replace the
+// 167 MB open-addressing hash (avg 1.68 probes, ~200 ns) with 2 bit tests
+// into a 32 MiB table.
 const TFS_R = 7;
+const TFS_F_BITS = 28; // 2^28 bits = 268M bits = 32 MiB
+const TFS_F_WORDS = 1 << (TFS_F_BITS - 5);
+const TFS_F_MASK = (1 << TFS_F_BITS) - 1;
+function tfsHash(k, seed) {
+  let x = (Math.imul(k ^ seed, 2654435761) >>> 0);
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x7feb352d);
+  x ^= x >>> 15;
+  return x >>> 0;
+}
 function buildTFS() {
   if (T.tfs) return;
-  const R = TFS_R;
-  const capBits = 25;
+  const R = 6;
+  const capBits = 21;
   const cap = 1 << capBits;
   const mask = cap - 1;
   const keys = new Uint32Array(cap).fill(0xFFFFFFFF);
@@ -456,63 +465,76 @@ function buildTFS() {
       i = (i + 1) & mask;
     }
   };
-  const findSlot = (k) => {
-    let i = hash(k);
-    while (true) {
-      const kk = keys[i];
-      if (kk === 0xFFFFFFFF) return -1;
-      if (kk === k) return i;
-      i = (i + 1) & mask;
-    }
-  };
-  let qcap = R <= 6 ? (1 << 21) : (1 << 24);
+  let qcap = 1 << 21;
   let queue = new Uint32Array(qcap);
   let qh = 0, qt = 0;
   insert(0, 0);
   queue[qt++] = 0;
-  let entries = 1;
-  const byDepth = [1];
   while (qh < qt) {
     const s = queue[qh++];
-    const si = findSlot(s);
+    let si = hash(s);
+    while (keys[si] !== s) si = (si + 1) & mask;
     const d = dists[si];
     if (d >= R) continue;
-    // decode s -> (tw, fl, sl): s = (tw*2048+fl)*495+sl
     const tw = (s / (2048 * 495)) | 0;
     const rem = s - tw * 2048 * 495;
     const fl = (rem / 495) | 0;
     const sl = rem - fl * 495;
     const baseT = tw * 18, baseF = fl * 18, baseS = sl * 18;
     for (let m = 0; m < 18; m++) {
-      const ntw = twistT[baseT + m];
-      const nfl = flipT[baseF + m];
-      const nsl = sliceMoveT[baseS + m];
-      const nk = (ntw * 2048 + nfl) * 495 + nsl;
+      const nk = (twistT[baseT + m] * 2048 + flipT[baseF + m]) * 495 + sliceMoveT[baseS + m];
       if (insert(nk, d + 1)) {
-        if (qt >= qcap) {
-          const nq = new Uint32Array(qcap * 2);
-          nq.set(queue);
-          queue = nq;
-          qcap *= 2;
-        }
+        if (qt >= qcap) { const nq = new Uint32Array(qcap * 2); nq.set(queue); queue = nq; qcap *= 2; }
         queue[qt++] = nk;
-        entries++;
-        byDepth[d + 1] = (byDepth[d + 1] || 0) + 1;
       }
     }
   }
-  T.tfs = { keys, dists, mask, R, entries };
+  // k=2 filter: all R<=6 keys + all successors of depth-6 keys.
+  const bits = new Uint32Array(TFS_F_WORDS);
+  const fins = (k) => {
+    const h1 = tfsHash(k, 0x12345678) & TFS_F_MASK;
+    bits[h1 >>> 5] |= 1 << (h1 & 31);
+    const h2 = tfsHash(k, 0x9e3779b9) & TFS_F_MASK;
+    bits[h2 >>> 5] |= 1 << (h2 & 31);
+  };
+  for (let i = 0; i < cap; i++) {
+    const k = keys[i];
+    if (k === 0xFFFFFFFF) continue;
+    fins(k);
+    if (dists[i] === R) {
+      const tw = (k / (2048 * 495)) | 0;
+      const rem = k - tw * 2048 * 495;
+      const fl = (rem / 495) | 0;
+      const sl = rem - fl * 495;
+      const baseT = tw * 18, baseF = fl * 18, baseS = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        fins((twistT[baseT + m] * 2048 + flipT[baseF + m]) * 495 + sliceMoveT[baseS + m]);
+      }
+    }
+  }
+  T.tfsR6 = { keys, dists, mask };
+  T.tfs = { bits, R: 7 };
   queue = null;
 }
-// Module-level lookup (cold paths, e.g. dist1Of). Hot paths hoist the arrays.
-function tfsLookup(flip, twist, slice) {
+// Module-level membership test (cold paths). True = maybe within 7.
+function tfsMember(flip, twist, slice) {
   const t = T.tfs;
+  if (!t) return true;
+  const k = (twist * 2048 + flip) * 495 + slice;
+  const h1 = tfsHash(k, 0x12345678) & TFS_F_MASK;
+  if ((t.bits[h1 >>> 5] & (1 << (h1 & 31))) === 0) return false;
+  const h2 = tfsHash(k, 0x9e3779b9) & TFS_F_MASK;
+  return (t.bits[h2 >>> 5] & (1 << (h2 & 31))) !== 0;
+}
+// R6 exact distance for dist1Of (cold): exact if <= 6, else 7.
+function tfsLookup(flip, twist, slice) {
+  const t = T.tfsR6;
   if (!t) return 0;
   const k = (twist * 2048 + flip) * 495 + slice;
   let i = (Math.imul(k, 2654435761) >>> 0) & t.mask;
   while (true) {
     const kk = t.keys[i];
-    if (kk === 0xFFFFFFFF) return t.R + 1;
+    if (kk === 0xFFFFFFFF) return 7;
     if (kk === k) return t.dists[i];
     i = (i + 1) & t.mask;
   }
@@ -533,22 +555,16 @@ function searchFrom(start, d1min, d1max, nodeBudget, state, useTFS) {
   const sUrd = T.sliceURtoDFParity, sUrf = T.sliceURFtoDLFParity;
   const twistFlipT = T.twistFlip || null;
   const tfsT = (useTFS === false) ? null : (T.tfs || null);
-  const tfsKeys = tfsT ? tfsT.keys : null;
-  const tfsDists = tfsT ? tfsT.dists : null;
-  const tfsMask = tfsT ? tfsT.mask : 0;
-  const tfsR = tfsT ? tfsT.R : 0;
-  // Hot-path TFS lookup (inlined probe). Returns exact distance if <= R,
-  // else R+1. Only called after the cheap tables pass and only when
-  // togo <= R (otherwise the bound R+1 can never prune).
-  const tfsD = (fl, tw, sl) => {
+  const tfsBits = tfsT ? tfsT.bits : null;
+  // Hot-path TFS membership (filter). True = state may be within 7 of G1.
+  // A false result is a safe prune at any remaining depth <= 7 (distance
+  // is provably > 7 >= togo); a true result never prunes.
+  const tfsM = (fl, tw, sl) => {
     const k = (tw * 2048 + fl) * 495 + sl;
-    let i = (Math.imul(k, 2654435761) >>> 0) & tfsMask;
-    while (true) {
-      const kk = tfsKeys[i];
-      if (kk === 0xFFFFFFFF) return tfsR + 1;
-      if (kk === k) return tfsDists[i];
-      i = (i + 1) & tfsMask;
-    }
+    const h1 = tfsHash(k, 0x12345678) & TFS_F_MASK;
+    if ((tfsBits[h1 >>> 5] & (1 << (h1 & 31))) === 0) return false;
+    const h2 = tfsHash(k, 0x9e3779b9) & TFS_F_MASK;
+    return (tfsBits[h2 >>> 5] & (1 << (h2 & 31))) !== 0;
   };
   const flip0 = start.flip;
   const twist0 = start.twist;
@@ -568,7 +584,7 @@ function searchFrom(start, d1min, d1max, nodeBudget, state, useTFS) {
   const dist1ok = (flip, twist, slice, togo) =>
     sFlip[N_SLICE * flip + slice] <= togo && sTwist[N_SLICE * twist + slice] <= togo &&
     (twistFlipT === null || twistFlipT[twist * N_FLIP + flip] <= togo) &&
-    (tfsKeys === null || togo > tfsR || tfsD(flip, twist, slice) <= togo);
+    (tfsBits === null || togo > TFS_R || tfsM(flip, twist, slice));
   const dist1okC = (flip, twist, slice, flipC, twistC, togo) =>
     dist1ok(flip, twist, slice, togo) &&
     (!CONJ90_ON || twistFlipT === null || twistFlipT[twistC * N_FLIP + flipC] <= togo);
@@ -662,7 +678,7 @@ function searchFrom(start, d1min, d1max, nodeBudget, state, useTFS) {
         nfC = flipT[baseFC + cm]; ntC = twistT[baseTC + cm];
         if (twistFlipT[ntC * N_FLIP + nfC] > togo - 1) continue;
       }
-      if (tfsKeys !== null && togo - 1 <= tfsR && tfsD(nf, nt, ns) > togo - 1) continue;
+      if (tfsBits !== null && togo - 1 <= TFS_R && !tfsM(nf, nt, ns)) continue;
       path[depth] = m;
       phase1(depth + 1, togo - 1, nf, nt, ns, (m / 3) | 0, nfC, ntC);
       if (state.stop) return;
