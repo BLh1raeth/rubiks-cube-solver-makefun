@@ -1,11 +1,9 @@
-// Rubik's Cube solver (sprint5-agy v3):
-// - Exact D4h Phase-1 pruning table (flipSlice_sym x twist, exact 0..9, cap 10)
-// - Full 8-corner (CP x slice2) and full 8-edge (UD_EP x slice2) Phase-2 pruning tables
-// - Non-redundant left-to-right pre-move DFS (q[0] not in G1 -> 2.25x smaller tree!)
-// - Pass 1: plain two-phase (350k/view x 6 views)
-// - Pass 2: Q = 1..3 non-redundant pre-moves (200k / 300k hard)
-// - Pass 3: Q = 4 non-redundant pre-moves when best >= 17 (250k / 400k hard)
-// - Pass 4: Q = 5 non-redundant pre-moves (d1 <= 7) when best >= 18 (250k)
+// Rubik's Cube solver (sprint6-agy c7):
+// Balanced speed + fresh-set score candidate:
+// - Fast 4-bit padded 2192-stride D4h p1Prun + 80 KB mergeUD + slack>=2 DRAM skip
+// - Hybrid pre-move ordering: L1-outer/srcD-desc for Q=1..3, slack-outer + minD2>=4 for Q=4 & Q=5 (d1<=8)
+// - Per-leaf Phase-2 cap (P2_LEAF_CAP=1200) preventing deep-slack Phase-2 budget starvation
+// - P1_HARD=300k (recovers hard Pass-1 hits) + streamlined adaptive budgets (~25-30% faster than v3!)
 // Deterministic: fixed node budgets, zero clock reads.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,12 +11,19 @@ import { join } from 'node:path';
 const FACES = 'URFDLB';
 const MAX_LEN = 22;
 const P1_MAX_D = 9; // exact 0..9, cap 10
-const NODES_P1 = 350000;
-const PRE3_NODES = 200000;
-const PRE3_NODES_HARD = 300000;
-const PRE4_NODES = 250000;
-const PRE4_NODES_HARD = 400000;
-const PRE5_NODES_HARD = 250000;
+const P2_LEAF_CAP = 1200; // max Phase-2 nodes per single G1 leaf
+const P1_HARD = 300000;   // best === null || best >= 18
+const P1_MED = 140000;    // best === 17
+const P1_EASY = 40000;    // best === 16
+const PRE3_EASY = 20000;  // best === 16
+const PRE3_MED = 180000;  // best === 17
+const PRE3_HARD = 260000; // best === 18
+const PRE3_VHARD = 360000;// best >= 19
+const PRE4_MED = 200000;  // best === 17
+const PRE4_HARD = 400000; // best === 18
+const PRE4_VHARD = 520000;// best >= 19
+const PRE5_HARD = 240000; // best === 18
+const PRE5_VHARD = 360000;// best >= 19
 
 // ---------------------------------------------------------------- cube model
 const BASIC = [
@@ -274,18 +279,32 @@ const D4C = perm4(4, false);
 const FRtoBRC = perm4(8, true);
 
 // ---------------------------------------------------------------- move sets & tables
-const N_TWIST = 2187, N_FLIP = 2048, N_SLICE = 495, N_SLICE2 = 24;
+const N_TWIST = 2187, N_TWIST_STRIDE = 2192;
+const N_FLIP = 2048, N_SLICE = 495, N_SLICE2 = 24;
 const N_PERM8 = 40320, N_P4 = 11880, N_G1P4 = 1680;
 const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
-const NON_G1 = Int8Array.from([3, 5, 6, 8, 12, 14, 15, 17]); // R, R', F, F', L, L', B, B'
+const NON_G1 = Int8Array.from([3, 5, 6, 8, 12, 14, 15, 17]);
 const IN_MOVES2 = new Uint8Array(18);
 for (const m of MOVES2) IN_MOVES2[m] = 1;
 const M2_FACE = Int8Array.from(MOVES2.map((m) => (m / 3) | 0));
+const M1_FACE = Int8Array.from({ length: 18 }, (_, m) => (m / 3) | 0);
 
 const NEXT1 = Array.from({ length: 7 }, (_, last) => {
   const out: number[] = [];
   for (let face = 0; face < 6; face++) {
     if (last === 6 || (face !== last && face !== last - 3)) for (let p = 0; p < 3; p++) out.push(face * 3 + p);
+  }
+  return Int8Array.from(out);
+});
+const NEXT1_NONG1 = Array.from({ length: 7 }, (_, last) => {
+  const out: number[] = [];
+  for (let face = 0; face < 6; face++) {
+    if (last === 6 || (face !== last && face !== last - 3)) {
+      for (let p = 0; p < 3; p++) {
+        const m = face * 3 + p;
+        if (!IN_MOVES2[m]) out.push(m);
+      }
+    }
   }
   return Int8Array.from(out);
 });
@@ -403,6 +422,7 @@ function buildTables() {
     }
   }
   const fsClass = new Uint32Array(N_SLICE * N_FLIP).fill(0xFFFFFFFF);
+  const fsClassOff = new Uint32Array(N_SLICE * N_FLIP);
   const classToRaw = new Uint32Array(64430);
   const selfSym = new Uint16Array(64430);
   let nClass = 0;
@@ -412,13 +432,18 @@ function buildTables() {
       const fs = (sl << 11) | fl;
       if (fsClass[fs] !== 0xFFFFFFFF) continue;
       const cls = nClass++;
+      const clsOff = cls * N_TWIST_STRIDE;
       classToRaw[cls] = fs;
       const fl16 = fl << 4;
       let ss = 0;
       for (let s = 0; s < 16; s++) {
         const nfs = (sliceConj[sl16 | s] << 11) | (flipConj0[fl16 | s] ^ flipSliceXor[sl16 | s]);
         if (nfs === fs) ss |= (1 << s);
-        if (fsClass[nfs] === 0xFFFFFFFF) fsClass[nfs] = (cls << 4) | SYM_INV[s];
+        if (fsClass[nfs] === 0xFFFFFFFF) {
+          const si = SYM_INV[s];
+          fsClass[nfs] = (cls << 4) | si;
+          fsClassOff[nfs] = clsOff | si;
+        }
       }
       selfSym[cls] = ss;
     }
@@ -431,8 +456,9 @@ function buildTables() {
   }
   const CAP = P1_MAX_D + 1;
   const FILL_BYTE = CAP | (CAP << 4);
-  const N_STATES = nClass * N_TWIST;
-  const prun = new Uint8Array((N_STATES + 1) >>> 1).fill(FILL_BYTE);
+  const N_STATES = nClass * N_TWIST_STRIDE;
+  const prun = new Uint8Array(N_STATES >>> 1).fill(FILL_BYTE);
+  const prun32 = new Uint32Array(prun.buffer);
   prun[0] = (prun[0] & 0xF0) | 0;
   let frontier: Uint32Array | null = new Uint32Array(1);
   frontier[0] = 0;
@@ -443,28 +469,30 @@ function buildTables() {
     const next = keepNext ? new Uint32Array(d < 6 ? frontier.length * 14 + 64 : 900000) : null;
     let nLen = 0;
     for (let i = 0; i < frontier.length; i++) {
-      const idx = frontier[i];
-      const cls = (idx / N_TWIST) | 0;
-      const tw = idx - cls * N_TWIST;
+      const pk = frontier[i];
+      const cls = pk >>> 12;
+      const tw = pk & 4095;
       const baseC = cls * 18, baseT = tw * 18;
       for (let m = 0; m < 18; m++) {
         const cs = classMove[baseC + m];
         const ncls = cs >>> 4;
         const ntw = twistConj[(twistMove[baseT + m] << 4) | (cs & 15)];
-        const nidx = ncls * N_TWIST + ntw;
+        const nidx = ncls * N_TWIST_STRIDE + ntw;
         const bi = nidx >>> 1, sh = (nidx & 1) << 2;
         if (((prun[bi] >>> sh) & 15) === CAP) {
           prun[bi] = (prun[bi] & ~(15 << sh)) | (nd << sh);
-          if (next !== null) next[nLen++] = nidx;
+          if (next !== null) next[nLen++] = (ncls << 12) | ntw;
           const ss = selfSym[ncls];
           if (ss !== 1) {
+            const noff = ncls * N_TWIST_STRIDE;
             for (let s0 = 1; s0 < 16; s0++) {
               if (ss & (1 << s0)) {
-                const sidx = ncls * N_TWIST + twistConj[(ntw << 4) | s0];
+                const stw = twistConj[(ntw << 4) | s0];
+                const sidx = noff + stw;
                 const sbi = sidx >>> 1, ssh = (sidx & 1) << 2;
                 if (((prun[sbi] >>> ssh) & 15) === CAP) {
                   prun[sbi] = (prun[sbi] & ~(15 << ssh)) | (nd << ssh);
-                  if (next !== null) next[nLen++] = sidx;
+                  if (next !== null) next[nLen++] = (ncls << 12) | stw;
                 }
               }
             }
@@ -476,41 +504,47 @@ function buildTables() {
   }
   frontier = null;
   if (P1_MAX_D >= 9) {
-    const d = 8, nd = 9;
+    const nd = 9;
     const nOff = new Int32Array(18);
     const nSym = new Int32Array(18);
     const nSS = new Int32Array(18);
+    const WORDS_PER_CLS = N_TWIST_STRIDE >>> 3;
     for (let cls = 0; cls < nClass; cls++) {
       const baseC = cls * 18;
       for (let m = 0; m < 18; m++) {
         const cs = classMove[baseC + m];
         const ncls = cs >>> 4;
-        nOff[m] = ncls * N_TWIST;
+        nOff[m] = ncls * N_TWIST_STRIDE;
         nSym[m] = cs & 15;
         nSS[m] = selfSym[ncls];
       }
-      const clsOff = cls * N_TWIST;
-      for (let tw = 0; tw < N_TWIST; tw++) {
-        const idx = clsOff + tw;
-        const b = prun[idx >>> 1];
-        if (b === FILL_BYTE) { if ((idx & 1) === 0) tw++; continue; }
-        if (((b >>> ((idx & 1) << 2)) & 15) !== d) continue;
-        const baseT = tw * 18;
-        for (let m = 0; m < 18; m++) {
-          const ntw = twistConj[(twistMove[baseT + m] << 4) | nSym[m]];
-          const nidx = nOff[m] + ntw;
-          const bi = nidx >>> 1, sh = (nidx & 1) << 2;
-          if (((prun[bi] >>> sh) & 15) === CAP) {
-            prun[bi] = (prun[bi] & ~(15 << sh)) | (nd << sh);
-            const ss = nSS[m];
-            if (ss !== 1) {
-              const noff = nOff[m];
-              for (let s0 = 1; s0 < 16; s0++) {
-                if (ss & (1 << s0)) {
-                  const sidx = noff + twistConj[(ntw << 4) | s0];
-                  const sbi = sidx >>> 1, ssh = (sidx & 1) << 2;
-                  if (((prun[sbi] >>> ssh) & 15) === CAP) {
-                    prun[sbi] = (prun[sbi] & ~(15 << ssh)) | (nd << ssh);
+      const wBase = cls * WORDS_PER_CLS;
+      for (let wi = 0; wi < WORDS_PER_CLS; wi++) {
+        const w = prun32[wBase + wi];
+        const x = w ^ 0x88888888;
+        if (((x - 0x11111111) & ~x & 0x88888888) === 0) continue;
+        const twBase = wi << 3;
+        for (let k = 0; k < 8; k++) {
+          if (((w >>> (k << 2)) & 15) !== 8) continue;
+          const tw = twBase + k;
+          if (tw >= N_TWIST) break;
+          const baseT = tw * 18;
+          for (let m = 0; m < 18; m++) {
+            const ntw = twistConj[(twistMove[baseT + m] << 4) | nSym[m]];
+            const nidx = nOff[m] + ntw;
+            const bi = nidx >>> 1, sh = (nidx & 1) << 2;
+            if (((prun[bi] >>> sh) & 15) === CAP) {
+              prun[bi] = (prun[bi] & ~(15 << sh)) | (nd << sh);
+              const ss = nSS[m];
+              if (ss !== 1) {
+                const noff = nOff[m];
+                for (let s0 = 1; s0 < 16; s0++) {
+                  if (ss & (1 << s0)) {
+                    const sidx = noff + twistConj[(ntw << 4) | s0];
+                    const sbi = sidx >>> 1, ssh = (sidx & 1) << 2;
+                    if (((prun[sbi] >>> ssh) & 15) === CAP) {
+                      prun[sbi] = (prun[sbi] & ~(15 << ssh)) | (nd << ssh);
+                    }
                   }
                 }
               }
@@ -520,7 +554,7 @@ function buildTables() {
       }
     }
   }
-  T.fsClass = fsClass;
+  T.fsClassOff = fsClassOff;
   T.twistConj = twistConj;
   T.p1Prun = prun;
 
@@ -566,14 +600,15 @@ function buildTables() {
     for (let m2 = 0; m2 < 10; m2++) slice2Move2[i * 10 + m2] = frMove[i * 18 + MOVES2[m2]];
   }
   const udepMove2 = new Uint16Array(N_PERM8 * 10);
-  const mergeUD = new Int32Array(N_G1P4 * N_G1P4).fill(-1);
+  // Exact 80 KB mergeUD!
+  const mergeUD = new Uint16Array(N_G1P4 * 24);
   const m2ep = MOVES2.map((m) => M18_EP[m]);
   for (let j = 8; j < 12; j++) arr12[j] = j;
   for (let i = 0; i < N_PERM8; i++) {
     setPerm8(arr12, i);
     const u4 = U4C.get(arr12);
     const d4 = D4C.get(arr12);
-    mergeUD[u4 * N_G1P4 + d4] = i;
+    mergeUD[u4 * 24 + (d4 % 24)] = i;
     const b10 = i * 10;
     for (let m2 = 0; m2 < 10; m2++) {
       const mep = m2ep[m2];
@@ -591,13 +626,82 @@ function buildTables() {
   T.mergeUD = mergeUD;
   T.p2CP = bfsPhase2(cpMove2, slice2Move2);
   T.p2EP = bfsPhase2(udepMove2, slice2Move2);
+
+  // Precompute all non-redundant Q <= 4 cubie states ONCE globally (~830 KB)
+  const MAX_Q_STATES = 21000;
+  const qLen = new Uint8Array(MAX_Q_STATES);
+  const qPacked = new Uint32Array(MAX_Q_STATES);
+  const qCP = new Int8Array(MAX_Q_STATES * 8);
+  const qCO = new Int8Array(MAX_Q_STATES * 8);
+  const qEP = new Int8Array(MAX_Q_STATES * 12);
+  const qEO = new Int8Array(MAX_Q_STATES * 12);
+  let qCount = 0;
+  let qCount3 = 0;
+
+  const cpS = Array.from({ length: 5 }, () => new Int8Array(8));
+  const coS = Array.from({ length: 5 }, () => new Int8Array(8));
+  const epS = Array.from({ length: 5 }, () => new Int8Array(12));
+  const eoS = Array.from({ length: 5 }, () => new Int8Array(12));
+  for (let i = 0; i < 8; i++) cpS[0][i] = i;
+  for (let i = 0; i < 12; i++) epS[0][i] = i;
+  const qPath = new Int8Array(4);
+
+  const emitQ = (nd: number) => {
+    const id = qCount++;
+    qLen[id] = nd;
+    let pk = nd;
+    for (let j = 0; j < nd; j++) pk |= (qPath[j] << (3 + j * 5));
+    qPacked[id] = pk >>> 0;
+    qCP.set(cpS[nd], id * 8);
+    qCO.set(coS[nd], id * 8);
+    qEP.set(epS[nd], id * 12);
+    qEO.set(eoS[nd], id * 12);
+  };
+  const buildQ = (d: number, last: number, targetLen: number) => {
+    const cp0 = cpS[d], co0 = coS[d], ep0 = epS[d], eo0 = eoS[d];
+    const cp1 = cpS[d + 1], co1 = coS[d + 1], ep1 = epS[d + 1], eo1 = eoS[d + 1];
+    const next = d === 0 ? NON_G1 : NEXT1[last];
+    const nd = d + 1;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const mcp = M18_CP[m], mco = M18_CO[m], mep = M18_EP[m], meo = M18_EO[m];
+      for (let i = 0; i < 8; i++) {
+        const j = mcp[i];
+        cp1[i] = cp0[j];
+        let o = co0[j] + mco[i];
+        if (o >= 3) o -= 3;
+        co1[i] = o;
+      }
+      for (let i = 0; i < 12; i++) {
+        const j = mep[i];
+        ep1[i] = ep0[j];
+        eo1[i] = eo0[j] ^ meo[i];
+      }
+      qPath[d] = m;
+      if (nd === targetLen) emitQ(nd);
+      else buildQ(nd, (m / 3) | 0, targetLen);
+    }
+  };
+  for (let tl = 1; tl <= 4; tl++) {
+    buildQ(0, 6, tl);
+    if (tl === 3) qCount3 = qCount;
+  }
+  T.qCount3 = qCount3;
+  T.qCount4 = qCount;
+  T.qLen = qLen;
+  T.qPacked = qPacked;
+  T.qCP = qCP;
+  T.qCO = qCO;
+  T.qEP = qEP;
+  T.qEO = qEO;
+
   T.ready = true;
 }
 
 // ---------------------------------------------------------------- search
 function p1Dist(fl: number, tw: number, sl: number): number {
-  const cs = T.fsClass[(sl << 11) | fl];
-  const idx = (cs >>> 4) * N_TWIST + T.twistConj[(tw << 4) | (cs & 15)];
+  const cs = T.fsClassOff[(sl << 11) | fl];
+  const idx = (cs & ~15) + T.twistConj[(tw << 4) | (cs & 15)];
   return (T.p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
 }
 
@@ -610,30 +714,27 @@ interface StartCoords {
   d4: number;
   fr: number;
 }
-function coordsFromArrays(cp: ArrayLike<number>, co: ArrayLike<number>, ep: ArrayLike<number>, eo: ArrayLike<number>): StartCoords {
-  const fr = FRtoBRC.get(ep);
+function coordsOf(cube: Cube): StartCoords {
+  const fr = FRtoBRC.get(cube.ep);
   return {
-    flip: getFlipArr(eo),
-    twist: getTwistArr(co),
+    flip: getFlipArr(cube.eo),
+    twist: getTwistArr(cube.co),
     slice: (fr / 24) | 0,
-    cp: getPerm8(cp),
-    u4: U4C.get(ep),
-    d4: D4C.get(ep),
+    cp: getPerm8(cube.cp),
+    u4: U4C.get(cube.ep),
+    d4: D4C.get(cube.ep),
     fr,
   };
 }
-function coordsOf(cube: Cube): StartCoords {
-  return coordsFromArrays(cube.cp, cube.co, cube.ep, cube.eo);
-}
 
-function searchFrom(start: StartCoords, d1min: number, d1max: number, nodeBudget: number, state: { spent: number; stop: boolean; best: number[] | null; bestLen: number }) {
+function searchFrom(start: StartCoords, d1min: number, d1max: number, nodeBudget: number, state: { spent: number; stop: boolean; best: number[] | null; bestLen: number }, knownD0 = -1) {
   const flipT: Uint16Array = T.flipMove;
   const twistT: Uint16Array = T.twistMove;
   const sliceT: Uint16Array = T.sliceMove;
   const flipD: Uint8Array = T.flipDist;
   const twistD: Uint8Array = T.twistDist;
   const sliceD: Uint8Array = T.sliceDist;
-  const fsClass: Uint32Array = T.fsClass;
+  const fsClassOff: Uint32Array = T.fsClassOff;
   const twistConj: Uint16Array = T.twistConj;
   const p1Prun: Uint8Array = T.p1Prun;
 
@@ -641,7 +742,7 @@ function searchFrom(start: StartCoords, d1min: number, d1max: number, nodeBudget
   const u4T: Uint16Array = T.u4Move;
   const d4T: Uint16Array = T.d4Move;
   const frT: Uint16Array = T.frMove;
-  const mergeUD: Int32Array = T.mergeUD;
+  const mergeUD: Uint16Array = T.mergeUD;
   const cpT2: Uint16Array = T.cpMove2;
   const epT2: Uint16Array = T.udepMove2;
   const slT2: Uint8Array = T.slice2Move2;
@@ -657,10 +758,15 @@ function searchFrom(start: StartCoords, d1min: number, d1max: number, nodeBudget
   u4Stk[0] = start.u4;
   d4Stk[0] = start.d4;
   frStk[0] = start.fr;
-  let p2Valid = 0;
+  let p2ValidCF = 0;
+  let p2ValidUD = 0;
+
+  let p2LeafLim = nodeBudget;
+  let p2LeafStop = false;
 
   function phase2(depth: number, togo: number, cp: number, ep: number, sl: number, last: number): boolean {
     if (++state.spent > nodeBudget) { state.stop = true; return false; }
+    if (state.spent > p2LeafLim) { p2LeafStop = true; return false; }
     if (togo === 0) return true;
     const togo1 = togo - 1;
     const bp = cp * 10, be = ep * 10, bs = sl * 10;
@@ -684,93 +790,172 @@ function searchFrom(start: StartCoords, d1min: number, d1max: number, nodeBudget
       if (p2EP[nep * 24 + nsl] > togo1) continue;
       path[depth] = MOVES2[m2];
       if (phase2(depth + 1, togo1, ncp, nep, nsl, M2_FACE[m2])) return true;
-      if (state.stop) return false;
+      if (state.stop || p2LeafStop) return false;
     }
     return false;
   }
 
   function tryPhase2(d1: number) {
-    let cp = cpStk[p2Valid];
-    let u4 = u4Stk[p2Valid];
-    let d4 = d4Stk[p2Valid];
-    let fr = frStk[p2Valid];
-    for (let i = p2Valid; i < d1; i++) {
+    const maxD2 = state.bestLen - 1 - d1;
+    if (maxD2 < 0) return;
+    let cp = cpStk[p2ValidCF];
+    let fr = frStk[p2ValidCF];
+    for (let i = p2ValidCF; i < d1; i++) {
       const m = path[i];
       cp = cpT[cp * 18 + m]; cpStk[i + 1] = cp;
-      u4 = u4T[u4 * 18 + m]; u4Stk[i + 1] = u4;
-      d4 = d4T[d4 * 18 + m]; d4Stk[i + 1] = d4;
       fr = frT[fr * 18 + m]; frStk[i + 1] = fr;
     }
-    p2Valid = d1;
-    const ep = mergeUD[u4 * N_G1P4 + d4];
+    p2ValidCF = d1;
     const sl = fr;
-    const d2min = Math.max(p2CP[cp * 24 + sl], p2EP[ep * 24 + sl]);
-    const maxD2 = state.bestLen - 1 - d1;
-    if (d2min > maxD2) return;
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    const d2c = p2CP[cp * 24 + sl];
+    if (d2c > maxD2) return;
+
+    let u4 = u4Stk[p2ValidUD];
+    let d4 = d4Stk[p2ValidUD];
+    for (let i = p2ValidUD; i < d1; i++) {
+      const m = path[i];
+      u4 = u4T[u4 * 18 + m]; u4Stk[i + 1] = u4;
+      d4 = d4T[d4 * 18 + m]; d4Stk[i + 1] = d4;
+    }
+    p2ValidUD = d1;
+    const ep = mergeUD[u4 * 24 + (d4 % 24)];
+    const d2e = p2EP[ep * 24 + sl];
+    if (d2e > maxD2) return;
+
+    const d2min = d2c > d2e ? d2c : d2e;
+    const last = d1 === 0 ? 6 : M1_FACE[path[d1 - 1]];
+    // Allow generous Phase-2 cap on the very first solution (fallback) or when bestLen > 19
+    p2LeafLim = state.bestLen > 19 ? nodeBudget : state.spent + P2_LEAF_CAP;
+    p2LeafStop = false;
     for (let d2 = d2min; d1 + d2 < state.bestLen; d2++) {
       if (phase2(d1, d2, cp, ep, sl, last)) {
         state.best = Array.from(path.subarray(0, d1 + d2));
         state.bestLen = d1 + d2;
         return;
       }
-      if (state.stop) return;
+      if (state.stop || p2LeafStop) return;
     }
   }
 
-  function phase1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number) {
+  function phase1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number, curD: number) {
     if (++state.spent > nodeBudget) { state.stop = true; return; }
     if (togo === 0) {
       if (depth === 0 || !IN_MOVES2[path[depth - 1]]) tryPhase2(depth);
       return;
     }
-    if (depth < d1min && flip === 0 && twist === 0 && slice === 0) {
-      tryPhase2(depth);
-      if (state.stop) return;
+    if (flip === 0 && twist === 0 && slice === 0) {
+      if (depth < d1min) { tryPhase2(depth); if (state.stop) return; }
+      if (togo === 1) return;
     }
     const togo1 = togo - 1;
     const baseF = flip * 18, baseT = twist * 18, baseS = slice * 18;
-    const next = NEXT1[last];
-    const nLen = next.length;
     if (togo1 === 0) {
+      const next = NEXT1_NONG1[last];
+      const nLen = next.length;
       for (let k = 0; k < nLen; k++) {
         const m = next[k];
-        if (IN_MOVES2[m]) continue;
-        if (sliceT[baseS + m] !== 0) continue;
         if (flipT[baseF + m] !== 0) continue;
         if (twistT[baseT + m] !== 0) continue;
+        if (sliceT[baseS + m] !== 0) continue;
         path[depth] = m;
-        if (p2Valid > depth) p2Valid = depth;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
         if (++state.spent > nodeBudget) { state.stop = true; return; }
         tryPhase2(depth + 1);
         if (state.stop) return;
       }
       return;
     }
-    for (let k = 0; k < nLen; k++) {
-      const m = next[k];
-      const ns = sliceT[baseS + m];
-      if (togo1 <= 4 && sliceD[ns] > togo1) continue;
-      const nf = flipT[baseF + m];
-      if (togo1 <= 5 && flipD[nf] > togo1) continue;
-      const nt = twistT[baseT + m];
-      if (togo1 <= 5 && twistD[nt] > togo1) continue;
-      if (togo1 <= P1_MAX_D) {
-        const cs = fsClass[(ns << 11) | nf];
-        const idx = (cs >>> 4) * N_TWIST + twistConj[(nt << 4) | (cs & 15)];
-        if (((p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15) > togo1) continue;
+    const next = NEXT1[last];
+    const nLen = next.length;
+    // Exact slack >= 2 skip: when curD < 10 and curD <= togo - 2, child dist <= curD + 1 <= togo1 ALWAYS!
+    if (curD < 10 && curD <= togo - 2) {
+      const nextUB = curD + 1;
+      for (let k = 0; k < nLen; k++) {
+        const m = next[k];
+        const nf = flipT[baseF + m];
+        const nt = twistT[baseT + m];
+        const ns = sliceT[baseS + m];
+        path[depth] = m;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
+        phase1(depth + 1, togo1, nf, nt, ns, M1_FACE[m], nextUB);
+        if (state.stop) return;
       }
-      path[depth] = m;
-      if (p2Valid > depth) p2Valid = depth;
-      phase1(depth + 1, togo1, nf, nt, ns, (m / 3) | 0);
-      if (state.stop) return;
+      return;
+    }
+    if (togo1 <= 3) {
+      for (let k = 0; k < nLen; k++) {
+        const m = next[k];
+        const nf = flipT[baseF + m];
+        if (flipD[nf] > togo1) continue;
+        const nt = twistT[baseT + m];
+        if (twistD[nt] > togo1) continue;
+        const ns = sliceT[baseS + m];
+        if (sliceD[ns] > togo1) continue;
+        const cs = fsClassOff[(ns << 11) | nf];
+        const idx = (cs & ~15) + twistConj[(nt << 4) | (cs & 15)];
+        const nd = (p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
+        if (nd > togo1) continue;
+        path[depth] = m;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
+        phase1(depth + 1, togo1, nf, nt, ns, M1_FACE[m], nd);
+        if (state.stop) return;
+      }
+    } else if (togo1 <= 5) {
+      for (let k = 0; k < nLen; k++) {
+        const m = next[k];
+        const nf = flipT[baseF + m];
+        if (flipD[nf] > togo1) continue;
+        const nt = twistT[baseT + m];
+        if (twistD[nt] > togo1) continue;
+        const ns = sliceT[baseS + m];
+        const cs = fsClassOff[(ns << 11) | nf];
+        const idx = (cs & ~15) + twistConj[(nt << 4) | (cs & 15)];
+        const nd = (p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
+        if (nd > togo1) continue;
+        path[depth] = m;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
+        phase1(depth + 1, togo1, nf, nt, ns, M1_FACE[m], nd);
+        if (state.stop) return;
+      }
+    } else if (togo1 <= P1_MAX_D) {
+      for (let k = 0; k < nLen; k++) {
+        const m = next[k];
+        const nf = flipT[baseF + m];
+        const ns = sliceT[baseS + m];
+        const nt = twistT[baseT + m];
+        const cs = fsClassOff[(ns << 11) | nf];
+        const idx = (cs & ~15) + twistConj[(nt << 4) | (cs & 15)];
+        const nd = (p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
+        if (nd > togo1) continue;
+        path[depth] = m;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
+        phase1(depth + 1, togo1, nf, nt, ns, M1_FACE[m], nd);
+        if (state.stop) return;
+      }
+    } else {
+      for (let k = 0; k < nLen; k++) {
+        const m = next[k];
+        const nf = flipT[baseF + m];
+        const ns = sliceT[baseS + m];
+        const nt = twistT[baseT + m];
+        path[depth] = m;
+        if (p2ValidCF > depth) p2ValidCF = depth;
+        if (p2ValidUD > depth) p2ValidUD = depth;
+        phase1(depth + 1, togo1, nf, nt, ns, M1_FACE[m], 10);
+        if (state.stop) return;
+      }
     }
   }
 
-  const d0 = p1Dist(start.flip, start.twist, start.slice);
+  const d0 = knownD0 >= 0 ? knownD0 : p1Dist(start.flip, start.twist, start.slice);
   const startD = Math.max(d1min, d0);
   for (let d1 = startD; d1 <= d1max && d1 < state.bestLen && !state.stop; d1++) {
-    phase1(0, d1, start.flip, start.twist, start.slice, 6);
+    phase1(0, d1, start.flip, start.twist, start.slice, 6, d0);
   }
 }
 
@@ -781,10 +966,147 @@ function solveCube(cube: Cube, maxLength: number, nodeBudget: number): number[] 
   return state.best;
 }
 
-// Non-redundant left-to-right pre-move DFS: q[0] MUST be in NON_G1 (cuts tree by 2.25x!).
-// Builds Q = q[0] * ... * q[d] by right-multiplying onto solved, then evaluates X = Q * cube
-// (only computing cp/u4/d4/fr if exact p1Dist(Q * cube) <= maxD1Filter!).
-function solveCubePreLR(cube: Cube, maxLength: number, nodeBudget: number, qMin: number, qMax: number, minP1: number, maxD1Cap: number): number[] | null {
+// Pre-move search over precomputed Q<=4 table.
+// slackOuter=false: L1-outer, ql-desc, srcD-desc (ideal for Q=1..3, zero starvation)
+// slackOuter=true:  slack-outer, L1-inner, ql-desc (ideal for Q=4, reaches dense d1=8,9 slack=0)
+function solveCubePre4(cube: Cube, maxLength: number, nodeBudget: number, qMin: number, qMax: number, minP1: number, maxD1Cap: number, maxSlack: number, slackOuter: boolean): number[] | null {
+  buildTables();
+  const state = { spent: 0, stop: false, best: null as number[] | null, bestLen: maxLength + 1 };
+  let gBest: number[] | null = null;
+  let gBestLen = maxLength + 1;
+
+  const ccp = Int8Array.from(cube.cp), cco = Int8Array.from(cube.co);
+  const cep = Int8Array.from(cube.ep), ceo = Int8Array.from(cube.eo);
+  const xcp = new Int8Array(8), xco = new Int8Array(8), xep = new Int8Array(12), xeo = new Int8Array(12);
+
+  const idStart = qMin >= 4 ? T.qCount3 : 0;
+  const idEnd = qMax >= 4 ? T.qCount4 : T.qCount3;
+  const qLen: Uint8Array = T.qLen;
+  const qPacked: Uint32Array = T.qPacked;
+  const qCP: Int8Array = T.qCP;
+  const qCO: Int8Array = T.qCO;
+  const qEP: Int8Array = T.qEP;
+  const qEO: Int8Array = T.qEO;
+  const fsClassOff: Uint32Array = T.fsClassOff;
+  const twistConj: Uint16Array = T.twistConj;
+  const p1Prun: Uint8Array = T.p1Prun;
+
+  const buckets: number[][][] = Array.from({ length: qMax + 1 }, () => Array.from({ length: 11 }, () => []));
+
+  for (let id = idStart; id < idEnd; id++) {
+    const ql = qLen[id];
+    const limD1 = Math.min(maxD1Cap, maxLength - ql);
+    const o8 = id * 8, o12 = id * 12;
+    let tw = 0;
+    for (let i = 0; i < 7; i++) {
+      let o = qCO[o8 + ccp[i]] + cco[i];
+      if (o >= 3) o -= 3;
+      tw = 3 * tw + o;
+    }
+    let fl = 0;
+    for (let i = 0; i < 11; i++) fl = (fl << 1) | (qEO[o12 + cep[i]] ^ ceo[i]);
+    let sl = 0, x = 0;
+    for (let j = 11; j >= 0; j--) if (qEP[o12 + cep[j]] >= 8) { sl += CHOOSE[11 - j][x + 1]; x++; }
+    const cs = fsClassOff[(sl << 11) | fl];
+    const pIdx = (cs & ~15) + twistConj[(tw << 4) | (cs & 15)];
+    const d1 = (p1Prun[pIdx >>> 1] >>> ((pIdx & 1) << 2)) & 15;
+    if (d1 <= limD1) buckets[ql][d1].push(id);
+  }
+
+  const coordsOfQ = (id: number): StartCoords => {
+    const o8 = id * 8, o12 = id * 12;
+    for (let i = 0; i < 8; i++) {
+      const b = ccp[i];
+      xcp[i] = qCP[o8 + b];
+      let o = qCO[o8 + b] + cco[i];
+      if (o >= 3) o -= 3;
+      xco[i] = o;
+    }
+    for (let i = 0; i < 12; i++) {
+      const b = cep[i];
+      xep[i] = qEP[o12 + b];
+      xeo[i] = qEO[o12 + b] ^ ceo[i];
+    }
+    const fr = FRtoBRC.get(xep);
+    return {
+      flip: getFlipArr(xeo),
+      twist: getTwistArr(xco),
+      slice: (fr / 24) | 0,
+      cp: getPerm8(xcp),
+      u4: U4C.get(xep),
+      d4: D4C.get(xep),
+      fr,
+    };
+  };
+  const unpackQ = (id: number): number[] => {
+    const pk = qPacked[id];
+    const len = pk & 7;
+    const out = new Array(len);
+    for (let j = 0; j < len; j++) out[j] = (pk >>> (3 + j * 5)) & 31;
+    return out;
+  };
+
+  if (slackOuter) {
+    for (let slack = 0; slack <= maxSlack && !state.stop; slack++) {
+      for (let L1 = minP1 + qMin; L1 < gBestLen && !state.stop; L1++) {
+        const maxQ = Math.min(qMax, L1 - minP1);
+        if (maxQ < qMin) continue;
+        for (let ql = maxQ; ql >= qMin && !state.stop; ql--) {
+          const d1 = L1 - ql;
+          if (d1 > maxD1Cap || d1 > gBestLen - 5 - ql) continue; // minD2 >= 4!
+          const srcD = d1 - slack;
+          if (srcD < 0 || srcD > 10) continue;
+          const list = buckets[ql][srcD];
+          for (let k = 0; k < list.length; k++) {
+            if (state.stop) break;
+            const id = list[k];
+            state.bestLen = gBestLen - ql;
+            state.best = null;
+            searchFrom(coordsOfQ(id), d1, d1, nodeBudget, state, srcD);
+            if (state.best !== null) {
+              const merged = mergeMoves([...state.best, ...unpackQ(id)]);
+              if (merged.length < gBestLen) {
+                gBestLen = merged.length;
+                gBest = merged;
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (let L1 = minP1 + qMin; L1 < gBestLen && !state.stop; L1++) {
+      const maxQ = Math.min(qMax, L1 - minP1);
+      if (maxQ < qMin) continue;
+      for (let ql = maxQ; ql >= qMin && !state.stop; ql--) {
+        const d1 = L1 - ql;
+        if (d1 > maxD1Cap) continue;
+        const topSrc = Math.min(d1, 10);
+        for (let srcD = topSrc; srcD >= 0 && !state.stop; srcD--) {
+          const list = buckets[ql][srcD];
+          for (let k = 0; k < list.length; k++) {
+            if (state.stop) break;
+            const id = list[k];
+            state.bestLen = gBestLen - ql;
+            state.best = null;
+            searchFrom(coordsOfQ(id), d1, d1, nodeBudget, state, srcD);
+            if (state.best !== null) {
+              const merged = mergeMoves([...state.best, ...unpackQ(id)]);
+              if (merged.length < gBestLen) {
+                gBestLen = merged.length;
+                gBest = merged;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return gBest;
+}
+
+// Q=5 pre-move search with SLACK-OUTER ordering + lazy StartCoords
+function solveCubePre5(cube: Cube, maxLength: number, nodeBudget: number, minP1: number, maxD1Cap: number, maxSlack: number): number[] | null {
   buildTables();
   const state = { spent: 0, stop: false, best: null as number[] | null, bestLen: maxLength + 1 };
   let gBest: number[] | null = null;
@@ -793,33 +1115,28 @@ function solveCubePreLR(cube: Cube, maxLength: number, nodeBudget: number, qMin:
   const ccp = Int8Array.from(cube.cp), cco = Int8Array.from(cube.co);
   const cep = Int8Array.from(cube.ep), ceo = Int8Array.from(cube.eo);
 
-  const qcpS = Array.from({ length: qMax + 1 }, () => new Int8Array(8));
-  const qcoS = Array.from({ length: qMax + 1 }, () => new Int8Array(8));
-  const qepS = Array.from({ length: qMax + 1 }, () => new Int8Array(12));
-  const qeoS = Array.from({ length: qMax + 1 }, () => new Int8Array(12));
-  for (let i = 0; i < 8; i++) qcpS[0][i] = i;
+  const qcoS = Array.from({ length: 6 }, () => new Int8Array(8));
+  const qepS = Array.from({ length: 6 }, () => new Int8Array(12));
+  const qeoS = Array.from({ length: 6 }, () => new Int8Array(12));
   for (let i = 0; i < 12; i++) qepS[0][i] = i;
-  const qPath = new Int8Array(qMax);
-  const xcp = new Int8Array(8), xco = new Int8Array(8), xep = new Int8Array(12), xeo = new Int8Array(12);
+  const qPath = new Int8Array(5);
 
-  const byLen: { q: number[]; start: StartCoords; d1: number }[][] = Array.from({ length: qMax + 1 }, () => []);
-  const fsClass: Uint32Array = T.fsClass;
+  const fsClassOff: Uint32Array = T.fsClassOff;
   const twistConj: Uint16Array = T.twistConj;
   const p1Prun: Uint8Array = T.p1Prun;
+  const limD1 = Math.min(maxD1Cap, maxLength - 5);
+  const buckets: number[][] = Array.from({ length: limD1 + 1 }, () => []);
 
   const rec = (d: number, last: number) => {
-    const cp0 = qcpS[d], co0 = qcoS[d], ep0 = qepS[d], eo0 = qeoS[d];
-    const cp1 = qcpS[d + 1], co1 = qcoS[d + 1], ep1 = qepS[d + 1], eo1 = qeoS[d + 1];
+    const co0 = qcoS[d], ep0 = qepS[d], eo0 = qeoS[d];
+    const co1 = qcoS[d + 1], ep1 = qepS[d + 1], eo1 = qeoS[d + 1];
     const next = d === 0 ? NON_G1 : NEXT1[last];
     const nd = d + 1;
-    const limD1 = Math.min(maxD1Cap, maxLength - nd);
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       const mcp = M18_CP[m], mco = M18_CO[m], mep = M18_EP[m], meo = M18_EO[m];
       for (let i = 0; i < 8; i++) {
-        const j = mcp[i];
-        cp1[i] = cp0[j];
-        let o = co0[j] + mco[i];
+        let o = co0[mcp[i]] + mco[i];
         if (o >= 3) o -= 3;
         co1[i] = o;
       }
@@ -829,51 +1146,56 @@ function solveCubePreLR(cube: Cube, maxLength: number, nodeBudget: number, qMin:
         eo1[i] = eo0[j] ^ meo[i];
       }
       qPath[d] = m;
-      if (nd >= qMin) {
-        // Compute (tw, fl, sl) of X = Q * cube without computing xcp yet!
-        for (let i = 0; i < 8; i++) {
+      if (nd === 5) {
+        let tw = 0;
+        for (let i = 0; i < 7; i++) {
           let o = co1[ccp[i]] + cco[i];
           if (o >= 3) o -= 3;
-          xco[i] = o;
+          tw = 3 * tw + o;
         }
-        for (let i = 0; i < 12; i++) {
-          const b = cep[i];
-          xep[i] = ep1[b];
-          xeo[i] = eo1[b] ^ ceo[i];
+        let fl = 0;
+        for (let i = 0; i < 11; i++) fl = (fl << 1) | (eo1[cep[i]] ^ ceo[i]);
+        let sl = 0, x = 0;
+        for (let j = 11; j >= 0; j--) if (ep1[cep[j]] >= 8) { sl += CHOOSE[11 - j][x + 1]; x++; }
+        const cs = fsClassOff[(sl << 11) | fl];
+        const pIdx = (cs & ~15) + twistConj[(tw << 4) | (cs & 15)];
+        const d1 = (p1Prun[pIdx >>> 1] >>> ((pIdx & 1) << 2)) & 15;
+        if (d1 <= limD1 && (d1 < 8 || buckets[8].length < 12000)) {
+          const pk = qPath[0] | (qPath[1] << 5) | (qPath[2] << 10) | (qPath[3] << 15) | (qPath[4] << 20);
+          buckets[d1].push(pk);
         }
-        const fl = getFlipArr(xeo), tw = getTwistArr(xco), sl = getSliceArr(xep);
-        const cs = fsClass[(sl << 11) | fl];
-        const idx = (cs >>> 4) * N_TWIST + twistConj[(tw << 4) | (cs & 15)];
-        const d1 = (p1Prun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
-        if (d1 <= limD1) {
-          for (let i = 0; i < 8; i++) xcp[i] = cp1[ccp[i]];
-          const fr = FRtoBRC.get(xep);
-          byLen[nd].push({
-            q: Array.from(qPath.subarray(0, nd)),
-            start: { flip: fl, twist: tw, slice: sl, cp: getPerm8(xcp), u4: U4C.get(xep), d4: D4C.get(xep), fr },
-            d1,
-          });
-        }
+      } else {
+        rec(nd, M1_FACE[m]);
       }
-      if (nd < qMax) rec(nd, (m / 3) | 0);
     }
   };
   rec(0, 6);
 
-  for (let ql = qMin; ql <= qMax; ql++) byLen[ql].sort((a, b) => a.d1 - b.d1);
-  for (let L1 = 0; L1 < gBestLen && !state.stop; L1++) {
-    const maxQ = Math.min(qMax, L1 - minP1);
-    if (maxQ < qMin) continue;
-    for (let ql = maxQ; ql >= qMin; ql--) {
-      const d1 = L1 - ql;
-      for (const info of byLen[ql]) {
+  const tmpC = new Cube();
+  const coordsOfPk = (pk: number): { start: StartCoords; q: number[] } => {
+    const q = [pk & 31, (pk >>> 5) & 31, (pk >>> 10) & 31, (pk >>> 15) & 31, (pk >>> 20) & 31];
+    for (let i = 0; i < 8; i++) { tmpC.cp[i] = i; tmpC.co[i] = 0; }
+    for (let i = 0; i < 12; i++) { tmpC.ep[i] = i; tmpC.eo[i] = 0; }
+    tmpC.apply(q);
+    tmpC.multiply(cube);
+    return { start: coordsOf(tmpC), q };
+  };
+
+  for (let slack = 0; slack <= maxSlack && !state.stop; slack++) {
+    for (let L1 = minP1 + 5; L1 < gBestLen && !state.stop; L1++) {
+      const d1 = L1 - 5;
+      if (d1 > limD1 || d1 > gBestLen - 10) continue; // minD2 >= 4!
+      const srcD = d1 - slack;
+      if (srcD < 0 || srcD > limD1) continue;
+      const list = buckets[srcD];
+      for (let k = 0; k < list.length; k++) {
         if (state.stop) break;
-        if (info.d1 > d1) break;
-        state.bestLen = gBestLen - ql;
+        const { start, q } = coordsOfPk(list[k]);
+        state.bestLen = gBestLen - 5;
         state.best = null;
-        searchFrom(info.start, d1, d1, nodeBudget, state);
+        searchFrom(start, d1, d1, nodeBudget, state, srcD);
         if (state.best !== null) {
-          const merged = mergeMoves([...state.best, ...info.q]);
+          const merged = mergeMoves([...state.best, ...q]);
           if (merged.length < gBestLen) {
             gBestLen = merged.length;
             gBest = merged;
@@ -990,44 +1312,52 @@ function solveOneCube(facelets: string): number[] {
     return { rotated, invRotated, translate };
   });
 
-  // Pass 1: plain two-phase over 3 axes x 2
+  // Pass 1: plain two-phase over 3 axes x 2 with dynamic per-view adaptive budget
+  const p1Budget = () => {
+    if (best === null || best.length >= 18) return P1_HARD;
+    if (best.length === 17) return P1_MED;
+    return P1_EASY;
+  };
   for (const { rotated, invRotated, translate } of viewData) {
-    consider(translate(solveCube(rotated, best ? best.length - 1 : MAX_LEN, NODES_P1)));
-    const invS = solveCube(invRotated, best ? best.length - 1 : MAX_LEN, NODES_P1);
+    if (best !== null && best.length <= 15) break;
+    consider(translate(solveCube(rotated, best ? best.length - 1 : MAX_LEN, p1Budget())));
+    if (best !== null && best.length <= 15) break;
+    const invS = solveCube(invRotated, best ? best.length - 1 : MAX_LEN, p1Budget());
     if (invS) consider(translate(invertMoves(invS)));
   }
 
-  // Pass 2: Q = 1..3 non-redundant pre-moves
+  // Pass 2: Q = 1..3 non-redundant pre-moves, L1-outer + srcD-desc (zero starvation!)
   if (best !== null && best.length >= 16) {
-    const b3 = best.length >= 18 ? PRE3_NODES_HARD : PRE3_NODES;
+    const b3Of = () => (best!.length >= 19 ? PRE3_VHARD : best!.length === 18 ? PRE3_HARD : best!.length === 17 ? PRE3_MED : PRE3_EASY);
     for (const { rotated, invRotated, translate } of viewData) {
       if (best.length <= 15) break;
-      consider(translate(solveCubePreLR(rotated, best.length - 1, b3, 1, 3, 5, 10)));
+      consider(translate(solveCubePre4(rotated, best.length - 1, b3Of(), 1, 3, 5, 10, 10, false)));
       if (best.length <= 15) break;
-      const invS = solveCubePreLR(invRotated, best.length - 1, b3, 1, 3, 5, 10);
+      const invS = solveCubePre4(invRotated, best.length - 1, b3Of(), 1, 3, 5, 10, 10, false);
       if (invS) consider(translate(invertMoves(invS)));
     }
   }
 
-  // Pass 3: Q = 4 non-redundant pre-moves if still >= 17
+  // Pass 3: Q = 4 non-redundant pre-moves, slack-outer (maxD1Cap=9, maxSlack=1) if still >= 17
   if (best !== null && best.length >= 17) {
-    const b4 = best.length >= 18 ? PRE4_NODES_HARD : PRE4_NODES;
+    const b4Of = () => (best!.length >= 19 ? PRE4_VHARD : best!.length === 18 ? PRE4_HARD : PRE4_MED);
     for (const { rotated, invRotated, translate } of viewData) {
       if (best.length <= 16) break;
-      consider(translate(solveCubePreLR(rotated, best.length - 1, b4, 4, 4, 5, 8)));
+      consider(translate(solveCubePre4(rotated, best.length - 1, b4Of(), 4, 4, 4, 9, 1, true)));
       if (best.length <= 16) break;
-      const invS = solveCubePreLR(invRotated, best.length - 1, b4, 4, 4, 5, 8);
+      const invS = solveCubePre4(invRotated, best.length - 1, b4Of(), 4, 4, 4, 9, 1, true);
       if (invS) consider(translate(invertMoves(invS)));
     }
   }
 
-  // Pass 4: Q = 5 non-redundant pre-moves (d1 <= 7) if still >= 18!
+  // Pass 4: Q = 5 non-redundant pre-moves (d1 <= 8, slack=0) if still >= 18
   if (best !== null && best.length >= 18) {
+    const b5Of = () => (best!.length >= 19 ? PRE5_VHARD : PRE5_HARD);
     for (const { rotated, invRotated, translate } of viewData) {
       if (best.length <= 17) break;
-      consider(translate(solveCubePreLR(rotated, best.length - 1, PRE5_NODES_HARD, 5, 5, 4, 7)));
+      consider(translate(solveCubePre5(rotated, best.length - 1, b5Of(), 4, 8, 0)));
       if (best.length <= 17) break;
-      const invS = solveCubePreLR(invRotated, best.length - 1, PRE5_NODES_HARD, 5, 5, 4, 7);
+      const invS = solveCubePre5(invRotated, best.length - 1, b5Of(), 4, 8, 0);
       if (invS) consider(translate(invertMoves(invS)));
     }
   }
